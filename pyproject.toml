@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "mcp-taiga-bridge"
-version = "0.1.0"
-description = "Taiga integration bridge for MCP"
+version = "0.2.0"
+description = "Taiga integration bridge for MCP with Code Execution Mode"
 requires-python = ">=3.10"
 authors = [{ name = "Talha Orak", email = "talhaorak.git@gmail.com" }]
 dependencies = [
@@ -38,7 +38,11 @@ file = "README.md"
 content-type = "text/markdown"
 
 [tool.setuptools]
-packages = ["src"]
+packages = ["src", "src.code_mode", "src.code_mode.models", "src.code_mode.services"]
+
+[project.scripts]
+mcp-taiga = "src.server:mcp.run"
+mcp-taiga-code-mode = "src.server_code_mode:mcp.run"
 
 [tool.isort]
 profile = "black"
