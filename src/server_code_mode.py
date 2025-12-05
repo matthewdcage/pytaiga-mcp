@@ -105,15 +105,26 @@ def _auto_login() -> Optional[str]:
 
 
 def _get_authenticated_client(session_id: Optional[str] = None) -> TaigaClientWrapper:
-    """Retrieves authenticated client for session ID."""
+    """Retrieves authenticated client for session ID.
+    
+    If session_id is empty, attempts auto-login from environment variables.
+    """
+    global _auto_session_id
+    
     if not session_id or session_id.strip() == "":
-        if _auto_session_id:
+        # Try to use existing auto-session
+        if _auto_session_id and _auto_session_id in active_sessions:
             session_id = _auto_session_id
         else:
-            raise PermissionError(
-                "No session_id provided and auto-login not configured. "
-                "Call login() or configure environment variables."
-            )
+            # Attempt auto-login on demand
+            auto_session = _auto_login()
+            if auto_session:
+                session_id = auto_session
+            else:
+                raise PermissionError(
+                    "No session_id provided and auto-login not configured. "
+                    "Call login() or set TAIGA_API_URL, TAIGA_USERNAME, TAIGA_PASSWORD env vars."
+                )
     
     client = active_sessions.get(session_id)
     if not client or not client.is_authenticated:
