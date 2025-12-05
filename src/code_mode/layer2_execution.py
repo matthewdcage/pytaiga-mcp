@@ -244,7 +244,7 @@ class SandboxEnvironment:
         
         return call_mcp_tool
     
-    def _wrap_code_in_async_context(self, code: str) -> str:
+    def _wrap_code_in_async_context(self, code: str, temp_dir: Path) -> str:
         """
         Wrap user code in async function for proper await context.
         
@@ -252,20 +252,92 @@ class SandboxEnvironment:
         
         Before: await callMCPTool(...)  # SyntaxError: 'await' outside function
         After:  Inside async def __main__()  # Valid
+        
+        Also injects callMCPTool function for subprocess IPC.
         """
         # Indent each line by 4 spaces
         lines = code.split('\n')
         indented = '\n'.join('    ' + line if line.strip() else line for line in lines)
         
-        wrapped = f"""
+        # Inject callMCPTool function code into the script
+        temp_dir_str = str(temp_dir).replace('\\', '\\\\')
+        
+        wrapped = f'''
 import asyncio
+import json
+import os
+import time
+import uuid
+from pathlib import Path
+
+# IPC temp directory for this execution
+__TEMP_DIR__ = Path("{temp_dir_str}")
+
+async def callMCPTool(tool_name: str, args: dict) -> any:
+    """
+    Call an MCP tool via file-based IPC.
+    
+    Writes a request JSON file and waits for the parent process
+    to write a response JSON file.
+    """
+    # Unique ID per call (PID + UUID)
+    call_id = f"{{os.getpid()}}_{{uuid.uuid4().hex[:8]}}"
+    request_file = __TEMP_DIR__ / f"tool_request_{{call_id}}.json"
+    response_file = __TEMP_DIR__ / f"tool_response_{{call_id}}.json"
+    
+    # Write request
+    request_data = {{
+        "tool_name": tool_name,
+        "args": args,
+        "call_id": call_id
+    }}
+    
+    with open(request_file, 'w') as f:
+        json.dump(request_data, f)
+    
+    # Wait for response with timeout
+    timeout = 30
+    start_time = time.time()
+    
+    while not response_file.exists():
+        if time.time() - start_time > timeout:
+            # Cleanup
+            if request_file.exists():
+                request_file.unlink()
+            raise TimeoutError(f"Tool call '{{tool_name}}' timed out")
+        await asyncio.sleep(0.1)
+    
+    # Read response
+    try:
+        with open(response_file, 'r') as f:
+            response_data = json.load(f)
+        
+        # Cleanup files
+        try:
+            request_file.unlink()
+        except:
+            pass
+        try:
+            response_file.unlink()
+        except:
+            pass
+        
+        if not response_data.get("success", False):
+            raise RuntimeError(
+                f"Tool '{{tool_name}}' failed: {{response_data.get('error', 'Unknown error')}}"
+            )
+        
+        return response_data.get("result")
+        
+    except json.JSONDecodeError as e:
+        raise RuntimeError(f"Invalid response from tool '{{tool_name}}': {{e}}")
 
 async def __main__():
 {indented}
 
 # Run the async main function
 asyncio.run(__main__())
-"""
+'''
         return wrapped
     
     def _instrument_code_for_iteration_limit(self, code: str) -> str:
@@ -378,8 +450,8 @@ def __check_iterations__():
             # Prepare code
             instrumented_code = self._instrument_code_for_iteration_limit(code)
             
-            # Bug #10 Fix: Wrap in async context
-            wrapped_code = self._wrap_code_in_async_context(instrumented_code)
+            # Bug #10 Fix: Wrap in async context and inject callMCPTool
+            wrapped_code = self._wrap_code_in_async_context(instrumented_code, temp_dir)
             
             # Write script file
             script_file = temp_dir / "exec_script.py"

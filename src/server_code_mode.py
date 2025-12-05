@@ -241,8 +241,9 @@ def get_user_story_statuses(session_id: str, project_id: int) -> List[Dict[str, 
 # --- Task Tools ---
 def list_tasks(session_id: str, project_id: int, **filters) -> List[Dict[str, Any]]:
     client = _get_authenticated_client(session_id)
-    query_params = {"project": project_id, **filters}
-    return client.api.tasks.list(query_params=query_params)
+    params = {"project": project_id, **filters}
+    # Using direct request due to pytaigaclient bug with query_params
+    return client.api._request('get', 'tasks', params=params)
 
 
 def create_task(project_id: int, subject: str, session_id: str = "", **kwargs) -> Dict[str, Any]:
@@ -281,8 +282,9 @@ def unassign_task_from_user(session_id: str, task_id: int) -> Dict[str, Any]:
 # --- Issue Tools ---
 def list_issues(session_id: str, project_id: int, **filters) -> List[Dict[str, Any]]:
     client = _get_authenticated_client(session_id)
-    query_params = {"project": project_id, **filters}
-    return client.api.issues.list(query_params=query_params)
+    params = {"project": project_id, **filters}
+    # Using direct request due to pytaigaclient bug with query_params
+    return client.api._request('get', 'issues', params=params)
 
 
 def create_issue(session_id: str, project_id: int, subject: str, priority_id: int, 
@@ -343,8 +345,9 @@ def get_issue_types(session_id: str, project_id: int) -> List[Dict[str, Any]]:
 # --- Epic Tools ---
 def list_epics(session_id: str, project_id: int, **filters) -> List[Dict[str, Any]]:
     client = _get_authenticated_client(session_id)
-    query_params = {"project": project_id, **filters}
-    return client.api.epics.list(query_params=query_params)
+    params = {"project": project_id, **filters}
+    # Using direct request due to pytaigaclient bug with query_params
+    return client.api._request('get', 'epics', params=params)
 
 
 def create_epic(session_id: str, project_id: int, subject: str, **kwargs) -> Dict[str, Any]:
@@ -383,7 +386,7 @@ def unassign_epic_from_user(session_id: str, epic_id: int) -> Dict[str, Any]:
 # --- Milestone Tools ---
 def list_milestones(session_id: str, project_id: int) -> List[Dict[str, Any]]:
     client = _get_authenticated_client(session_id)
-    return client.api.milestones.list(project_id=project_id)
+    return client.api.milestones.list(project=project_id)
 
 
 def create_milestone(session_id: str, project_id: int, name: str, 
