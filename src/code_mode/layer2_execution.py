@@ -9,6 +9,7 @@ Implements Anthropic's Code Execution with MCP pattern with all critical bug fix
 - Deadlock Fix: Parallel monitoring of tool calls
 - File Collision Fix: Unique IDs per call (PID + UUID)
 - JSON Serialization Fix: Recursive conversion for all types
+- Event Loop Fix: nest_asyncio for nested event loop support
 
 Tools:
 - execute_python_code: Execute Python code in sandbox with callMCPTool()
@@ -28,6 +29,15 @@ from typing import Dict, Any, Optional, Callable
 from datetime import datetime, date
 from pydantic import BaseModel
 import logging
+
+# Fix for "This event loop is already running" error
+# When MCP server runs in async context, nested asyncio.run() calls fail
+# nest_asyncio patches asyncio to allow nested event loops
+try:
+    import nest_asyncio
+    nest_asyncio.apply()
+except ImportError:
+    pass  # Will fail if nested loops occur without nest_asyncio
 
 logger = logging.getLogger(__name__)
 
@@ -657,12 +667,40 @@ def execute_python_code(
         timeout=timeout
     )
     
-    # Run async execution
+    # Run async execution with proper event loop handling
+    # nest_asyncio.apply() at module level allows nested event loops
     try:
-        loop = asyncio.get_event_loop()
-    except RuntimeError:
-        loop = asyncio.new_event_loop()
-        asyncio.set_event_loop(loop)
-    
-    result = loop.run_until_complete(sandbox.execute(code))
-    return result
+        # Try to get the current event loop
+        try:
+            loop = asyncio.get_running_loop()
+            # If we're already in an async context, use run_until_complete
+            # nest_asyncio makes this work
+            result = loop.run_until_complete(sandbox.execute(code))
+        except RuntimeError:
+            # No running loop, create one
+            try:
+                loop = asyncio.get_event_loop()
+            except RuntimeError:
+                loop = asyncio.new_event_loop()
+                asyncio.set_event_loop(loop)
+            result = loop.run_until_complete(sandbox.execute(code))
+        return result
+    except RuntimeError as e:
+        if "This event loop is already running" in str(e):
+            logger.error(
+                "Event loop conflict detected. Ensure nest_asyncio is installed: "
+                "uv add nest_asyncio"
+            )
+            return {
+                "success": False,
+                "output": "",
+                "error": (
+                    "Event loop conflict: The MCP server is running in async mode "
+                    "but nested event loops are not enabled. "
+                    "Install nest_asyncio: 'uv add nest_asyncio' and restart the server."
+                ),
+                "error_type": "execution",
+                "execution_time": 0.0,
+                "tool_calls": 0
+            }
+        raise

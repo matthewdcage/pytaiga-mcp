@@ -19,6 +19,7 @@ dependencies = [
     "tenacity>=8.2.0",
     "pytest>=8.3.5",
     "pytaigaclient",
+    "nest-asyncio>=1.6.0",
 ]
 
 [project.optional-dependencies]
