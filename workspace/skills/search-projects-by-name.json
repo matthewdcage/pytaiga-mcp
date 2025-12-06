@@ -1,0 +1,29 @@
+{
+  "metadata": {
+    "skill_id": "search-projects-by-name",
+    "name": "Search Projects by Name",
+    "description": "Searches Taiga projects by name (partial match) and returns matching project details. Useful for linking accounts to projects.",
+    "version": "1.0.0",
+    "author": null,
+    "tags": [
+      "search",
+      "projects",
+      "lookup"
+    ],
+    "created_at": "2025-12-05T15:48:33.596599",
+    "updated_at": "2025-12-05T15:48:33.596601",
+    "usage_count": 0,
+    "success_count": 0
+  },
+  "code": "\n# Search projects by name\nsearch_term = params.get('search_term', '').lower()\n\nlogin_result = await callMCPTool('login', {\n    'host': 'https://project.ai-advantage.au',\n    'username': 'matthew@hydradigital.com.au',\n    'password': 'TaigaAdmin2025!'\n})\nsession_id = login_result.get('session_id')\n\nprojects = await callMCPTool('list_projects', {'session_id': session_id})\n\n# Filter by search term\nmatches = [p for p in projects if search_term in p.get('name', '').lower() or search_term in p.get('slug', '').lower()]\n\nprint(f\"Found {len(matches)} project(s) matching '{search_term}':\\n\")\nfor p in matches:\n    print(f\"  ID: {p.get('id')}\")\n    print(f\"  Name: {p.get('name')}\")\n    print(f\"  Slug: {p.get('slug')}\")\n    print(f\"  Description: {(p.get('description') or 'N/A')[:100]}\")\n    print()\n",
+  "parameters": [
+    {
+      "name": "search_term",
+      "type": "string",
+      "description": "Name or slug to search for (partial match)",
+      "required": true,
+      "default": null
+    }
+  ],
+  "example_usage": null
+}

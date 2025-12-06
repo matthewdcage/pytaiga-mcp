@@ -10,3 +10,4 @@
 # Domain tools are in TOOL_CATALOG and callable via callMCPTool() only
 
 __version__ = "1.0.0"
+

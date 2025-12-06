@@ -314,3 +314,4 @@ def sort_data_records(
         "data": sorted_records,
         "execution_time": round(execution_time, 4)
     }
+

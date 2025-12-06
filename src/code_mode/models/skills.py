@@ -97,3 +97,4 @@ class SkillStats(BaseModel):
         default_factory=list,
         description="Most frequently used skills"
     )
+

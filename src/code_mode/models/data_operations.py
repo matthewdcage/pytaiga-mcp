@@ -93,3 +93,4 @@ class SortResult(BaseModel):
     sort_applied: str = Field(..., description="Description of sort applied")
     data: List[Dict[str, Any]] = Field(..., description="Sorted records")
     execution_time: float = Field(default=0.0, description="Processing time in seconds")
+

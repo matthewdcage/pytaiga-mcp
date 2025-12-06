@@ -1,0 +1,37 @@
+{
+  "metadata": {
+    "skill_id": "sync-project-to-database",
+    "name": "Sync Taiga Project to Reporting Database",
+    "description": "Fetches all epics, user stories, and tasks from a Taiga project and outputs commands to sync to the reporting SQLite database. Use this before generating reports.",
+    "version": "1.0.0",
+    "author": null,
+    "tags": [
+      "sync",
+      "database",
+      "reporting",
+      "bulk"
+    ],
+    "created_at": "2025-12-05T15:51:58.033037",
+    "updated_at": "2025-12-05T15:51:58.033040",
+    "usage_count": 0,
+    "success_count": 0
+  },
+  "code": "\n# Sync Taiga project data for reporting database\nfrom datetime import datetime\n\nproject_id = params.get('project_id', 1)\naccount_id = params.get('account_id')  # Optional, for linking\n\n# Login\nlogin_result = await callMCPTool('login', {\n    'host': 'https://project.ai-advantage.au',\n    'username': 'matthew@hydradigital.com.au',\n    'password': 'TaigaAdmin2025!'\n})\nsession_id = login_result.get('session_id')\n\n# Fetch project details\nprojects = await callMCPTool('list_projects', {'session_id': session_id})\nproject = next((p for p in projects if p.get('id') == project_id), None)\n\nif not project:\n    print(f\"ERROR: Project {project_id} not found\")\nelse:\n    project_name = project.get('name')\n    project_slug = project.get('slug')\n    \n    # Fetch all data\n    epics = await callMCPTool('list_epics', {'session_id': session_id, 'project_id': project_id})\n    stories = await callMCPTool('list_user_stories', {'session_id': session_id, 'project_id': project_id})\n    tasks = await callMCPTool('list_tasks', {'session_id': session_id, 'project_id': project_id})\n    \n    print(f\"=== TAIGA SYNC DATA ===\")\n    print(f\"Project: {project_name} (ID: {project_id})\")\n    print(f\"Epics: {len(epics)}\")\n    print(f\"User Stories: {len(stories)}\")\n    print(f\"Tasks: {len(tasks)}\")\n    \n    # Output sync data as JSON\n    sync_data = {\n        \"project\": {\n            \"taiga_project_id\": project_id,\n            \"name\": project_name,\n            \"slug\": project_slug\n        },\n        \"epics\": [\n            {\n                \"taiga_epic_id\": e.get('id'),\n                \"subject\": e.get('subject'),\n                \"status\": e.get('status_extra_info', {}).get('name'),\n                \"is_closed\": e.get('is_closed', False)\n            }\n            for e in epics\n        ],\n        \"user_stories\": [\n            {\n                \"taiga_user_story_id\": s.get('id'),\n                \"subject\": s.get('subject'),\n                \"status\": s.get('status_extra_info', {}).get('name'),\n                \"is_closed\": s.get('is_closed', False),\n                \"epic_id\": s.get('epic', {}).get('id') if s.get('epic') else None,\n                \"finished_date\": s.get('finish_date')\n            }\n            for s in stories\n        ],\n        \"tasks\": [\n            {\n                \"taiga_task_id\": t.get('id'),\n                \"subject\": t.get('subject'),\n                \"status\": t.get('status_extra_info', {}).get('name'),\n                \"is_closed\": t.get('is_closed', False),\n                \"user_story_id\": t.get('user_story')\n            }\n            for t in tasks\n        ],\n        \"synced_at\": datetime.now().isoformat()\n    }\n    \n    print(\"\\n=== SYNC JSON ===\")\n    print(json.dumps(sync_data, indent=2, default=str))\n",
+  "parameters": [
+    {
+      "name": "project_id",
+      "type": "integer",
+      "description": "Taiga project ID to sync",
+      "required": true,
+      "default": null
+    },
+    {
+      "name": "account_id",
+      "type": "integer",
+      "description": "Reporting account ID to link (optional)",
+      "required": false,
+      "default": null
+    }
+  ],
+  "example_usage": null
+}

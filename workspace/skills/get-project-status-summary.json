@@ -1,0 +1,37 @@
+{
+  "metadata": {
+    "skill_id": "get-project-status-summary",
+    "name": "Get Project Status Summary for Reporting",
+    "description": "Fetches comprehensive project status including epics, user stories by status, recent completions, and in-progress work. Returns a structured summary suitable for reporting emails.",
+    "version": "1.0.0",
+    "author": null,
+    "tags": [
+      "reporting",
+      "status",
+      "summary",
+      "projects"
+    ],
+    "created_at": "2025-12-05T15:48:02.574933",
+    "updated_at": "2025-12-05T15:48:02.574935",
+    "usage_count": 0,
+    "success_count": 0
+  },
+  "code": "\n# Get comprehensive project status for reporting\nfrom datetime import datetime\n\n# Login\nlogin_result = await callMCPTool('login', {\n    'host': 'https://project.ai-advantage.au',\n    'username': os.environ.get('TAIGA_USERNAME', 'matthew@hydradigital.com.au'),\n    'password': os.environ.get('TAIGA_PASSWORD', 'TaigaAdmin2025!')\n})\nsession_id = login_result.get('session_id')\n\nproject_id = params.get('project_id', 1)\ndays_lookback = params.get('days_lookback', 30)\n\n# Fetch all data\nepics = await callMCPTool('list_epics', {'session_id': session_id, 'project_id': project_id})\nstories = await callMCPTool('list_user_stories', {'session_id': session_id, 'project_id': project_id})\ntasks = await callMCPTool('list_tasks', {'session_id': session_id, 'project_id': project_id})\n\n# Process user stories by status\nstory_stats = {'total': len(stories), 'by_status': {}, 'completed': 0, 'in_progress': 0}\nfor s in stories:\n    status = s.get('status_extra_info', {}).get('name', 'Unknown')\n    is_closed = s.get('is_closed', False)\n    if status not in story_stats['by_status']:\n        story_stats['by_status'][status] = 0\n    story_stats['by_status'][status] += 1\n    if is_closed:\n        story_stats['completed'] += 1\n    elif status not in ['New', 'Backlog']:\n        story_stats['in_progress'] += 1\n\n# Recently completed (last N days)\ncutoff_date = (datetime.now() - timedelta(days=days_lookback)).isoformat()\nrecently_completed = [\n    {'subject': s.get('subject'), 'finished': s.get('finish_date')}\n    for s in stories \n    if s.get('is_closed') and s.get('finish_date') and s.get('finish_date') > cutoff_date\n]\nrecently_completed.sort(key=lambda x: x['finished'], reverse=True)\n\n# In progress items\nin_progress = [\n    {'subject': s.get('subject'), 'status': s.get('status_extra_info', {}).get('name')}\n    for s in stories \n    if not s.get('is_closed') and s.get('status_extra_info', {}).get('name') not in ['New', 'Backlog']\n]\n\n# Upcoming (New/Ready)\nupcoming = [\n    {'subject': s.get('subject'), 'status': s.get('status_extra_info', {}).get('name')}\n    for s in stories \n    if not s.get('is_closed') and s.get('status_extra_info', {}).get('name') in ['New', 'Ready']\n][:5]\n\n# Task summary\ntask_stats = {'total': len(tasks), 'by_status': {}}\nfor t in tasks:\n    status = t.get('status_extra_info', {}).get('name', 'Unknown')\n    if status not in task_stats['by_status']:\n        task_stats['by_status'][status] = 0\n    task_stats['by_status'][status] += 1\n\n# Build summary\nresult = {\n    'project_id': project_id,\n    'summary': {\n        'epics_total': len(epics),\n        'stories': story_stats,\n        'tasks': task_stats\n    },\n    'recently_completed': recently_completed[:5],\n    'in_progress': in_progress[:5],\n    'upcoming': upcoming,\n    'generated_at': datetime.now().isoformat()\n}\n\nprint(json.dumps(result, indent=2, default=str))\n",
+  "parameters": [
+    {
+      "name": "project_id",
+      "type": "integer",
+      "description": "Taiga project ID",
+      "required": true,
+      "default": null
+    },
+    {
+      "name": "days_lookback",
+      "type": "integer",
+      "description": "Days to look back for recently completed items",
+      "required": false,
+      "default": 30
+    }
+  ],
+  "example_usage": "Execute with params: {\"project_id\": 1, \"days_lookback\": 30}"
+}

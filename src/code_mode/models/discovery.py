@@ -60,3 +60,4 @@ class SearchToolsResponse(BaseModel):
         description="Matching tools organized by category"
     )
     detail_level: DetailLevel = Field(..., description="Detail level of returned information")
+

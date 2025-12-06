@@ -410,3 +410,4 @@ def get_skills_service() -> SkillsService:
     if _skills_service is None:
         _skills_service = SkillsService()
     return _skills_service
+

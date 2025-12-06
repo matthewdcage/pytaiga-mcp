@@ -2,6 +2,7 @@
 import logging
 import logging.config
 import uuid
+import os
 from typing import Optional, List, Dict, Any
 
 from mcp.server.fastmcp import FastMCP
@@ -26,6 +27,10 @@ logging.getLogger("pytaigaclient").setLevel(logging.WARNING)
 # Store active sessions: session_id -> TaigaClientWrapper instance
 active_sessions: Dict[str, TaigaClientWrapper] = {}
 
+# --- Auto-login Support ---
+# Global session ID for auto-authenticated session
+_auto_session_id: Optional[str] = None
+
 # --- MCP Server Definition ---
 # No lifespan needed for this approach
 mcp = FastMCP(
@@ -33,14 +38,76 @@ mcp = FastMCP(
     dependencies=["pytaigaclient"]
 )
 
+
+# --- Auto-login Function ---
+def _auto_login() -> Optional[str]:
+    """
+    Attempts to auto-login using environment variables.
+    Returns session_id if successful, None otherwise.
+    """
+    global _auto_session_id
+    
+    # Check if already auto-logged in
+    if _auto_session_id and _auto_session_id in active_sessions:
+        return _auto_session_id
+    
+    # Read environment variables
+    taiga_host = os.getenv("TAIGA_API_URL") or os.getenv("TAIGA_HOST")
+    taiga_username = os.getenv("TAIGA_USERNAME")
+    taiga_password = os.getenv("TAIGA_PASSWORD")
+    
+    # Only auto-login if all credentials are present
+    if not all([taiga_host, taiga_username, taiga_password]):
+        logger.info("Auto-login not configured (missing TAIGA_API_URL, TAIGA_USERNAME, or TAIGA_PASSWORD)")
+        return None
+    
+    # Clean up the host URL (remove /api/v1/ suffix if present)
+    taiga_host = taiga_host.rstrip('/')
+    if taiga_host.endswith('/api/v1'):
+        taiga_host = taiga_host[:-7]
+    
+    try:
+        logger.info(f"Attempting auto-login for user '{taiga_username}' on {taiga_host}")
+        wrapper = TaigaClientWrapper(host=taiga_host)
+        login_successful = wrapper.login(username=taiga_username, password=taiga_password)
+        
+        if login_successful:
+            _auto_session_id = str(uuid.uuid4())
+            active_sessions[_auto_session_id] = wrapper
+            logger.info(f"Auto-login successful! Session ID: {_auto_session_id[:8]}...")
+            return _auto_session_id
+        else:
+            logger.error("Auto-login failed: login returned False")
+            return None
+            
+    except Exception as e:
+        logger.error(f"Auto-login failed: {e}")
+        return None
+
+
+# Attempt auto-login on startup
+_auto_login()
+
 # --- Helper Function for Session Validation ---
 
 
-def _get_authenticated_client(session_id: str) -> TaigaClientWrapper:
+def _get_authenticated_client(session_id: Optional[str] = None) -> TaigaClientWrapper:
     """
     Retrieves the authenticated TaigaClientWrapper for a given session ID.
+    If session_id is None or empty, tries to use auto-login session.
     Raises PermissionError if the session is invalid or not found.
     """
+    # If no session_id provided, try auto-session
+    if not session_id or session_id.strip() == "":
+        if _auto_session_id:
+            logger.debug(f"Using auto-login session: {_auto_session_id[:8]}...")
+            session_id = _auto_session_id
+        else:
+            raise PermissionError(
+                "No session_id provided and auto-login not configured. "
+                "Either call login() to get a session_id, or configure TAIGA_API_URL, "
+                "TAIGA_USERNAME, and TAIGA_PASSWORD environment variables for auto-login.")
+    
     client = active_sessions.get(session_id)
     # Also check if the client object itself exists and is authenticated
     if not client or not client.is_authenticated:
@@ -48,7 +115,7 @@ def _get_authenticated_client(session_id: str) -> TaigaClientWrapper:
         # Raise PermissionError - FastMCP will map this to an appropriate error response
         raise PermissionError(
             f"Invalid or expired session ID: '{session_id}'. Please login again.")
-    logger.debug(f"Retrieved valid client for session ID: {session_id}")
+    logger.debug(f"Retrieved valid client for session ID: {session_id[:8]}...")
     return client
 
 # --- MCP Tools ---
@@ -108,10 +175,10 @@ def login(host: str, username: str, password: str) -> Dict[str, str]:
 
 # --- Project Tools ---
 
-@mcp.tool("list_projects", description="Lists projects accessible to the user associated with the provided session_id.")
-def list_projects(session_id: str) -> List[Dict[str, Any]]:
+@mcp.tool("list_projects", description="Lists projects accessible to the user. Optional session_id (uses auto-login if not provided).")
+def list_projects(session_id: str = "") -> List[Dict[str, Any]]:
     """Lists projects accessible by the authenticated user."""
-    logger.info(f"Executing list_projects for session {session_id[:8]}...")
+    logger.info(f"Executing list_projects for session {session_id[:8] if session_id else 'auto'}...")
     taiga_client_wrapper = _get_authenticated_client(session_id) # Use wrapper variable name
     try:
         # Use pytaigaclient syntax: client.resource.method()
@@ -292,26 +359,31 @@ def list_user_stories(session_id: str, project_id: int, **filters) -> List[Dict[
         raise RuntimeError(f"Server error listing user stories: {e}")
 
 
-@mcp.tool("create_user_story", description="Creates a new user story within a project.")
-def create_user_story(session_id: str, project_id: int, subject: str, **kwargs) -> Dict[str, Any]:
+@mcp.tool("create_user_story", description="Creates a new user story within a project. Optional session_id (uses auto-login if not provided).")
+def create_user_story(project_id: int, subject: str, session_id: str = "", **kwargs) -> Dict[str, Any]:
     """Creates a user story. Requires project_id and subject. Optional fields (description, milestone_id, status_id, assigned_to_id, etc.) via kwargs."""
     logger.info(
-        f"Executing create_user_story '{subject}' in project {project_id}, session {session_id[:8]}...")
-    taiga_client_wrapper = _get_authenticated_client(session_id) # Use wrapper variable name
-    if not subject:
-        raise ValueError("User story subject cannot be empty.")
+        f"Executing create_user_story '{subject}' in project {project_id}, session {session_id[:8] if session_id else 'auto'}...")
+    
+    # Validate required parameters
+    if not subject or not subject.strip():
+        raise ValueError("User story subject cannot be empty or whitespace only.")
+    if not isinstance(project_id, int) or project_id <= 0:
+        raise ValueError(f"Invalid project_id: {project_id}. Must be a positive integer.")
+    
+    taiga_client_wrapper = _get_authenticated_client(session_id)
+    
     try:
         # Use pytaigaclient syntax: client.resource.create(project=..., subject=..., **kwargs)
         story = taiga_client_wrapper.api.user_stories.create(
-            project=project_id, subject=subject, **kwargs)
+            project=project_id, subject=subject.strip(), **kwargs)
         logger.info(
-            f"User story '{subject}' created successfully (ID: {story.get('id', 'N/A')}).") # Use .get() for safety
-        # return story.to_dict() # Remove .to_dict()
-        return story # Return directly
+            f"User story '{subject}' created successfully (ID: {story.get('id', 'N/A')}).")
+        return story
     except TaigaException as e:
         logger.error(
             f"Taiga API error creating user story '{subject}': {e}", exc_info=False)
-        raise e
+        raise TaigaException(f"Failed to create user story in project {project_id}: {str(e)}")
     except Exception as e:
         logger.error(
             f"Unexpected error creating user story '{subject}': {e}", exc_info=True)
@@ -452,9 +524,10 @@ def list_tasks(session_id: str, project_id: int, **filters) -> List[Dict[str, An
         f"Executing list_tasks for project {project_id}, session {session_id[:8]}, filters: {filters}")
     taiga_client_wrapper = _get_authenticated_client(session_id) # Use wrapper variable name
     try:
-        # Use pytaigaclient syntax: client.resource.list(project=..., **filters)
-        tasks = taiga_client_wrapper.api.tasks.list(project=project_id, **filters)
-        # return [t.to_dict() for t in tasks] # Remove .to_dict()
+        # pytaigaclient Tasks.list expects query_params as a dict
+        # Format: list(query_params=Optional[Dict[str, Any]])
+        query_params = {"project": project_id, **filters}
+        tasks = taiga_client_wrapper.api.tasks.list(query_params=query_params)
         return tasks # Return directly
     except TaigaException as e:
         logger.error(
@@ -466,24 +539,35 @@ def list_tasks(session_id: str, project_id: int, **filters) -> List[Dict[str, An
         raise RuntimeError(f"Server error listing tasks: {e}")
 
 
-@mcp.tool("create_task", description="Creates a new task within a project.")
-def create_task(session_id: str, project_id: int, subject: str, **kwargs) -> Dict[str, Any]:
+@mcp.tool("create_task", description="Creates a new task within a project. Optional session_id (uses auto-login if not provided).")
+def create_task(project_id: int, subject: str, session_id: str = "", **kwargs) -> Dict[str, Any]:
     """Creates a task. Requires project_id and subject. Optional fields (description, milestone_id, status_id, user_story_id, assigned_to_id, etc.) via kwargs."""
     logger.info(
-        f"Executing create_task '{subject}' in project {project_id}, session {session_id[:8]}...")
-    taiga_client_wrapper = _get_authenticated_client(session_id) # Use wrapper variable name
-    if not subject:
-        raise ValueError("Task subject cannot be empty.")
+        f"Executing create_task '{subject}' in project {project_id}, session {session_id[:8] if session_id else 'auto'}...")
+    
+    # Validate required parameters
+    if not subject or not subject.strip():
+        raise ValueError("Task subject cannot be empty or whitespace only.")
+    if not isinstance(project_id, int) or project_id <= 0:
+        raise ValueError(f"Invalid project_id: {project_id}. Must be a positive integer.")
+    
+    taiga_client_wrapper = _get_authenticated_client(session_id)
+    
     try:
-        # Use pytaigaclient syntax: client.resource.create(project=..., subject=..., **kwargs)
-        task = taiga_client_wrapper.api.tasks.create(project=project_id, subject=subject, **kwargs)
+        # pytaigaclient Tasks.create expects a 'data' dict, not **kwargs
+        # Format: create(project=int, subject=str, data=Optional[Dict])
+        task = taiga_client_wrapper.api.tasks.create(
+            project=project_id, 
+            subject=subject.strip(), 
+            data=kwargs if kwargs else None
+        )
         logger.info(f"Task '{subject}' created successfully (ID: {task.get('id', 'N/A')}).")
-        # return task.to_dict() # Remove .to_dict()
-        return task # Return directly
+        return task
     except TaigaException as e:
         logger.error(
             f"Taiga API error creating task '{subject}': {e}", exc_info=False)
-        raise e
+        # Re-raise with more context
+        raise TaigaException(f"Failed to create task in project {project_id}: {str(e)}")
     except Exception as e:
         logger.error(
             f"Unexpected error creating task '{subject}': {e}", exc_info=True)
@@ -536,11 +620,12 @@ def update_task(session_id: str, task_id: int, **kwargs) -> Dict[str, Any]:
         if not version:
             raise ValueError(f"Could not determine version for task {task_id}")
             
-        # Use edit method for partial updates with keyword arguments
+        # pytaigaclient Tasks.edit expects: edit(task_id, version, data)
+        # Format: edit(task_id=int, version=int, data=Dict[str, Any])
         updated_task = taiga_client_wrapper.api.tasks.edit(
             task_id=task_id,
             version=version,
-            **kwargs
+            data=kwargs
         )
         logger.info(f"Task {task_id} update request sent.")
         return updated_task
@@ -561,8 +646,9 @@ def delete_task(session_id: str, task_id: int) -> Dict[str, Any]:
         f"Executing delete_task ID {task_id} for session {session_id[:8]}...")
     taiga_client_wrapper = _get_authenticated_client(session_id) # Use wrapper variable name
     try:
-        # Use pytaigaclient syntax: client.resource.delete(id=...)
-        taiga_client_wrapper.api.tasks.delete(id=task_id)
+        # pytaigaclient Tasks.delete expects task_id as positional argument
+        # Format: delete(task_id)
+        taiga_client_wrapper.api.tasks.delete(task_id)
         logger.info(f"Task {task_id} deleted successfully.")
         return {"status": "deleted", "task_id": task_id}
     except TaigaException as e:
@@ -608,9 +694,10 @@ def list_issues(session_id: str, project_id: int, **filters) -> List[Dict[str, A
         f"Executing list_issues for project {project_id}, session {session_id[:8]}, filters: {filters}")
     taiga_client_wrapper = _get_authenticated_client(session_id) # Use wrapper variable name
     try:
-        # Use pytaigaclient syntax: client.resource.list(project_id=..., **filters)
-        issues = taiga_client_wrapper.api.issues.list(project_id=project_id, **filters)
-        # return [i.to_dict() for i in issues] # Remove .to_dict()
+        # pytaigaclient Issues.list expects query_params as a dict
+        # Format: list(query_params=Optional[Dict[str, Any]])
+        query_params = {"project": project_id, **filters}
+        issues = taiga_client_wrapper.api.issues.list(query_params=query_params)
         return issues # Return directly
     except TaigaException as e:
         logger.error(
@@ -627,29 +714,47 @@ def create_issue(session_id: str, project_id: int, subject: str, priority_id: in
     """Creates an issue. Requires project_id, subject, priority_id, status_id, severity_id, type_id. Optional fields (description, assigned_to_id, etc.) via kwargs."""
     logger.info(
         f"Executing create_issue '{subject}' in project {project_id}, session {session_id[:8]}...")
-    taiga_client_wrapper = _get_authenticated_client(session_id) # Use wrapper variable name
-    if not subject:
-        raise ValueError("Issue subject cannot be empty.")
+    
+    # Validate required parameters
+    if not subject or not subject.strip():
+        raise ValueError("Issue subject cannot be empty or whitespace only.")
+    if not isinstance(project_id, int) or project_id <= 0:
+        raise ValueError(f"Invalid project_id: {project_id}. Must be a positive integer.")
+    
+    # Validate required IDs
+    for param_name, param_value in [
+        ("priority_id", priority_id),
+        ("status_id", status_id),
+        ("severity_id", severity_id),
+        ("type_id", type_id)
+    ]:
+        if not isinstance(param_value, int) or param_value <= 0:
+            raise ValueError(f"Invalid {param_name}: {param_value}. Must be a positive integer. Use get_issue_priorities/statuses/severities/types to get valid IDs.")
+    
+    taiga_client_wrapper = _get_authenticated_client(session_id)
+    
     try:
-        # Use pytaigaclient syntax: client.resource.create(...)
-        # Assuming pytaigaclient expects _id suffix for relational fields in create, but 'project' for project itself
-        issue = taiga_client_wrapper.api.issues.create(
-            project=project_id,         # Changed project_id to project
-            subject=subject,
-            priority_id=priority_id, # Assume _id suffix
-            status_id=status_id,     # Assume _id suffix
-            type_id=type_id,         # Assume _id suffix
-            severity_id=severity_id, # Assume _id suffix
+        # pytaigaclient Issues.create expects a 'data' dict, not **kwargs
+        # Format: create(project=int, subject=str, data=Optional[Dict])
+        data = {
+            "priority": priority_id,
+            "status": status_id,
+            "type": type_id,
+            "severity": severity_id,
             **kwargs
+        }
+        issue = taiga_client_wrapper.api.issues.create(
+            project=project_id,
+            subject=subject.strip(),
+            data=data
         )
         logger.info(
             f"Issue '{subject}' created successfully (ID: {issue.get('id', 'N/A')}).")
-        # return issue.to_dict() # Remove .to_dict()
-        return issue # Return directly
+        return issue
     except TaigaException as e:
         logger.error(
             f"Taiga API error creating issue '{subject}': {e}", exc_info=False)
-        raise e
+        raise TaigaException(f"Failed to create issue in project {project_id}: {str(e)}")
     except Exception as e:
         logger.error(
             f"Unexpected error creating issue '{subject}': {e}", exc_info=True)
@@ -702,11 +807,12 @@ def update_issue(session_id: str, issue_id: int, **kwargs) -> Dict[str, Any]:
         if not version:
             raise ValueError(f"Could not determine version for issue {issue_id}")
             
-        # Use edit method for partial updates with keyword arguments
+        # pytaigaclient Issues.edit expects: edit(issue_id, version, data)
+        # Format: edit(issue_id=int, version=int, data=Dict[str, Any])
         updated_issue = taiga_client_wrapper.api.issues.edit(
             issue_id=issue_id,
             version=version,
-            **kwargs
+            data=kwargs
         )
         logger.info(f"Issue {issue_id} update request sent.")
         return updated_issue
@@ -854,9 +960,10 @@ def list_epics(session_id: str, project_id: int, **filters) -> List[Dict[str, An
         f"Executing list_epics for project {project_id}, session {session_id[:8]}, filters: {filters}")
     taiga_client_wrapper = _get_authenticated_client(session_id) # Use wrapper variable name
     try:
-        # Use pytaigaclient syntax: client.resource.list(project_id=..., **filters)
-        epics = taiga_client_wrapper.api.epics.list(project_id=project_id, **filters)
-        # return [e.to_dict() for e in epics] # Remove .to_dict()
+        # pytaigaclient Epics.list expects query_params as a dict
+        # Format: list(query_params=Optional[Dict[str, Any]])
+        query_params = {"project": project_id, **filters}
+        epics = taiga_client_wrapper.api.epics.list(query_params=query_params)
         return epics # Return directly
     except TaigaException as e:
         logger.error(

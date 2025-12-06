@@ -263,3 +263,4 @@ def get_tool_registry_stats() -> Dict[str, Any]:
             "Wiki Pages"
         ]
     }
+

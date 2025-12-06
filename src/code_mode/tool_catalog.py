@@ -618,3 +618,4 @@ if __name__ == "__main__":
     print("\nTools by category:")
     for category, tools in catalog.items():
         print(f"  {category}: {len(tools)} tools")
+

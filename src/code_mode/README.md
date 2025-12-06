@@ -182,3 +182,4 @@ export TAIGA_PASSWORD="your_password"
 - [Anthropic: Code Execution with MCP](https://www.anthropic.com/engineering/code-execution-with-mcp)
 - [MCP Specification](https://modelcontextprotocol.io)
 - [FastMCP](https://github.com/jlowin/fastmcp)
+
