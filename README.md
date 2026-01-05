@@ -25,6 +25,24 @@ By using the MCP standard, this bridge allows AI systems to maintain contextual 
 
 ## Features
 
+### Resilience & Reliability (v0.2.0+)
+
+The bridge now includes enterprise-grade resilience features for reliable AI agent integration:
+
+- **Lazy Authentication**: Authentication happens on first tool call, not at server startup - eliminates startup failures
+- **Automatic Retry with Backoff**: Transient network failures automatically retry up to 3 times with exponential backoff
+- **Session Recovery**: Expired sessions are automatically re-authenticated without manual intervention
+- **Health Monitoring**: Built-in `health_check` and `get_connection_status` tools for diagnostics
+- **Structured Error Responses**: Errors include `is_retryable` flag for intelligent agent decision-making
+- **Session Tracking**: Monitors session freshness, failure counts, and proactively refreshes before expiration
+
+Configuration via environment variables:
+| Variable | Description | Default |
+|----------|-------------|---------|
+| `TAIGA_MAX_RETRIES` | Max retry attempts for transient failures | 3 |
+| `TAIGA_RETRY_DELAY` | Base delay between retries (seconds) | 1.0 |
+| `TAIGA_SESSION_REFRESH_INTERVAL` | Session refresh interval (seconds) | 3600 |
+
 ### Comprehensive Resource Support
 
 The bridge supports the following Taiga resources with complete CRUD operations:
@@ -83,14 +101,13 @@ The bridge can be configured through environment variables or a `.env` file:
 | Environment Variable | Description | Default |
 | --- | --- | --- |
 | `TAIGA_API_URL` | Base URL for the Taiga API | http://localhost:9000 |
-| `SESSION_EXPIRY` | Session expiration time in seconds | 28800 (8 hours) |
+| `TAIGA_USERNAME` | Username for auto-login (optional) | - |
+| `TAIGA_PASSWORD` | Password for auto-login (optional) | - |
 | `TAIGA_TRANSPORT` | Transport mode (stdio or sse) | stdio |
-| `REQUEST_TIMEOUT` | API request timeout in seconds | 30 |
-| `MAX_CONNECTIONS` | Maximum number of HTTP connections | 10 |
-| `MAX_KEEPALIVE_CONNECTIONS` | Max keepalive connections | 5 |
-| `RATE_LIMIT_REQUESTS` | Max requests per minute | 100 |
+| `TAIGA_MAX_RETRIES` | Max retry attempts for transient failures | 3 |
+| `TAIGA_RETRY_DELAY` | Base delay between retries (seconds) | 1.0 |
+| `TAIGA_SESSION_REFRESH_INTERVAL` | Session refresh interval (seconds) | 3600 |
 | `LOG_LEVEL` | Logging level | INFO |
-| `LOG_FILE` | Path to log file | taiga_mcp.log |
 
 Create a `.env` file in the project root to set these values:
 
@@ -161,9 +178,41 @@ You can set the transport mode in several ways:
 - Setting the `TAIGA_TRANSPORT` environment variable 
 - Adding `TAIGA_TRANSPORT=sse` to your `.env` file
 
-### Authentication Flow
+### Auto-Login (Recommended)
 
-This MCP bridge uses a session-based authentication model:
+When `TAIGA_USERNAME` and `TAIGA_PASSWORD` environment variables are set, the bridge automatically authenticates on the first tool call - no manual login required:
+
+```python
+# With auto-login configured, just call tools directly - no session_id needed!
+projects = client.call_tool("list_projects", {})
+task = client.call_tool("create_task", {
+    "project_id": 123,
+    "subject": "My Task"
+})
+```
+
+The server will:
+1. Authenticate lazily on first tool call
+2. Automatically re-authenticate if the session expires
+3. Retry transient failures with exponential backoff
+
+### Health Check Tools
+
+Monitor connection status with built-in health tools:
+
+```python
+# Check overall health
+health = client.call_tool("health_check", {})
+# Returns: {"status": "connected", "session_valid": true, "api_reachable": true, "latency_ms": 45.2, ...}
+
+# Get detailed connection status
+status = client.call_tool("get_connection_status", {})
+# Returns: {"connected": true, "session_info": {...}, "statistics": {...}, "config": {...}}
+```
+
+### Manual Authentication Flow
+
+For environments without auto-login, use session-based authentication:
 
 1. **Login**: Clients must first authenticate using the `login` tool:
    ```python
@@ -256,12 +305,12 @@ client.call_tool("logout", {"session_id": session_id})
 ### Project Structure
 
 ```
-pyTaigaMCP/
+mcp-taiga/
 ├── src/
 │   ├── server.py          # MCP server implementation with tools
-│   ├── taiga_client.py    # Taiga API client with all CRUD operations
-│   ├── tools.py           # MCP tools definitions
-│   └── config.py          # Configuration settings with Pydantic
+│   ├── taiga_client.py    # Taiga API client with session management
+│   ├── resilience.py      # Retry logic, error types, session tracking
+│   └── code_mode/         # Code execution mode (optional)
 ├── tests/
 │   ├── conftest.py        # Shared pytest fixtures
 │   ├── unit/              # Unit tests

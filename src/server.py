@@ -1,15 +1,39 @@
 # server_fastmcp.py
+"""
+Taiga MCP Server with Resilience Features.
+Implements lazy authentication, automatic session recovery, and retry logic.
+"""
 import logging
 import logging.config
 import uuid
 import os
 from typing import Optional, List, Dict, Any
+from datetime import datetime
 
 from mcp.server.fastmcp import FastMCP
 from pytaigaclient.exceptions import TaigaException
+from tenacity import (
+    retry,
+    stop_after_attempt,
+    wait_exponential,
+    retry_if_exception_type,
+    RetryError
+)
 
-# Assuming taiga_client.py is in the same directory or accessible via PYTHONPATH
+# Local imports
 from src.taiga_client import TaigaClientWrapper
+from src.resilience import (
+    config as resilience_config,
+    session_state,
+    TaigaError,
+    TaigaErrorCode,
+    classify_exception,
+    transient_error,
+    session_expired_error,
+    auth_failed_error,
+    ConnectionStatus,
+    HealthCheckResult,
+)
 
 # --- Logging Setup ---
 logging.basicConfig(
@@ -30,63 +54,178 @@ active_sessions: Dict[str, TaigaClientWrapper] = {}
 # --- Auto-login Support ---
 # Global session ID for auto-authenticated session
 _auto_session_id: Optional[str] = None
+_auto_login_attempted: bool = False  # Track if we've tried auto-login
+
 
 # --- MCP Server Definition ---
-# No lifespan needed for this approach
 mcp = FastMCP(
     "Taiga Bridge (Session ID)",
-    dependencies=["pytaigaclient"]
+    dependencies=["pytaigaclient", "tenacity"]
 )
 
 
-# --- Auto-login Function ---
-def _auto_login() -> Optional[str]:
+# --- Resilient Auto-login Function ---
+def _get_auto_login_credentials() -> tuple:
     """
-    Attempts to auto-login using environment variables.
-    Returns session_id if successful, None otherwise.
+    Get auto-login credentials from environment variables.
+    
+    Returns:
+        Tuple of (host, username, password) or (None, None, None) if not configured
     """
-    global _auto_session_id
-    
-    # Check if already auto-logged in
-    if _auto_session_id and _auto_session_id in active_sessions:
-        return _auto_session_id
-    
-    # Read environment variables
     taiga_host = os.getenv("TAIGA_API_URL") or os.getenv("TAIGA_HOST")
     taiga_username = os.getenv("TAIGA_USERNAME")
     taiga_password = os.getenv("TAIGA_PASSWORD")
     
-    # Only auto-login if all credentials are present
+    if not all([taiga_host, taiga_username, taiga_password]):
+        return None, None, None
+    
+    return taiga_host, taiga_username, taiga_password
+
+
+def _auto_login_with_retry() -> Optional[str]:
+    """
+    Attempts to auto-login using environment variables with retry logic.
+    Returns session_id if successful, None otherwise.
+    
+    Uses exponential backoff for transient failures.
+    """
+    global _auto_session_id, _auto_login_attempted
+    _auto_login_attempted = True
+    
+    # Check if already auto-logged in and session is valid
+    if _auto_session_id and _auto_session_id in active_sessions:
+        client = active_sessions[_auto_session_id]
+        if client.is_authenticated:
+            # Validate the session is still working
+            if client.validate_session():
+                logger.debug(f"Existing auto-session still valid: {_auto_session_id[:8]}...")
+                return _auto_session_id
+            else:
+                logger.warning("Existing auto-session expired, will re-authenticate")
+                # Clear the old session
+                active_sessions.pop(_auto_session_id, None)
+                _auto_session_id = None
+    
+    # Get credentials
+    taiga_host, taiga_username, taiga_password = _get_auto_login_credentials()
+    
     if not all([taiga_host, taiga_username, taiga_password]):
         logger.info("Auto-login not configured (missing TAIGA_API_URL, TAIGA_USERNAME, or TAIGA_PASSWORD)")
         return None
     
-    # Clean up the host URL (remove /api/v1/ suffix if present)
-    taiga_host = taiga_host.rstrip('/')
-    if taiga_host.endswith('/api/v1'):
-        taiga_host = taiga_host[:-7]
+    # Attempt login with retry
+    max_retries = resilience_config.max_retries
+    retry_delay = resilience_config.retry_delay
     
-    try:
-        logger.info(f"Attempting auto-login for user '{taiga_username}' on {taiga_host}")
-        wrapper = TaigaClientWrapper(host=taiga_host)
-        login_successful = wrapper.login(username=taiga_username, password=taiga_password)
-        
-        if login_successful:
-            _auto_session_id = str(uuid.uuid4())
-            active_sessions[_auto_session_id] = wrapper
-            logger.info(f"Auto-login successful! Session ID: {_auto_session_id[:8]}...")
-            return _auto_session_id
-        else:
-            logger.error("Auto-login failed: login returned False")
-            return None
+    last_error = None
+    for attempt in range(1, max_retries + 1):
+        try:
+            logger.info(f"Auto-login attempt {attempt}/{max_retries} for user '{taiga_username}' on {taiga_host}")
+            wrapper = TaigaClientWrapper(host=taiga_host)
+            login_successful = wrapper.login(username=taiga_username, password=taiga_password)
             
-    except Exception as e:
-        logger.error(f"Auto-login failed: {e}")
-        return None
+            if login_successful:
+                _auto_session_id = str(uuid.uuid4())
+                active_sessions[_auto_session_id] = wrapper
+                session_state.record_auth(_auto_session_id)
+                logger.info(f"Auto-login successful! Session ID: {_auto_session_id[:8]}...")
+                return _auto_session_id
+            else:
+                logger.error("Auto-login failed: login returned False")
+                last_error = "Login returned False"
+                
+        except TaigaException as e:
+            last_error = e
+            error_msg = str(e).lower()
+            # Don't retry on credential errors
+            if "401" in error_msg or "unauthorized" in error_msg or "password" in error_msg:
+                logger.error(f"Auto-login failed with credential error: {e}")
+                break
+            logger.warning(f"Auto-login attempt {attempt} failed: {e}")
+            
+        except (ConnectionError, TimeoutError, OSError) as e:
+            last_error = e
+            logger.warning(f"Auto-login attempt {attempt} failed with network error: {e}")
+            
+        except Exception as e:
+            last_error = e
+            logger.error(f"Auto-login attempt {attempt} failed with unexpected error: {e}")
+        
+        # Wait before retry (except on last attempt)
+        if attempt < max_retries:
+            wait_time = retry_delay * (2 ** (attempt - 1))  # Exponential backoff
+            wait_time = min(wait_time, 30)  # Cap at 30 seconds
+            logger.info(f"Waiting {wait_time:.1f}s before retry...")
+            import time
+            time.sleep(wait_time)
+    
+    logger.error(f"Auto-login failed after {max_retries} attempts. Last error: {last_error}")
+    return None
 
 
-# Attempt auto-login on startup
-_auto_login()
+def _ensure_valid_session() -> str:
+    """
+    Ensures a valid session exists, attempting authentication if needed.
+    
+    This is the core resilience function that:
+    1. Checks if we have a valid auto-session
+    2. Validates the session is still working
+    3. Attempts re-authentication if session expired
+    4. Uses retry logic for transient failures
+    
+    Returns:
+        A valid session_id
+        
+    Raises:
+        PermissionError: If no valid session can be established
+    """
+    global _auto_session_id
+    
+    # Check if we have a potentially valid session
+    if _auto_session_id and _auto_session_id in active_sessions:
+        client = active_sessions[_auto_session_id]
+        
+        # Check if session is fresh (not expired based on time)
+        if session_state.is_session_fresh(resilience_config.session_refresh_interval):
+            if client.is_authenticated:
+                logger.debug(f"Using fresh auto-session: {_auto_session_id[:8]}...")
+                return _auto_session_id
+        else:
+            # Session might be stale, validate it
+            logger.debug("Session age exceeded refresh interval, validating...")
+            if client.validate_session():
+                # Still valid, update the auth time
+                session_state.record_auth(_auto_session_id)
+                logger.debug(f"Session validated successfully: {_auto_session_id[:8]}...")
+                return _auto_session_id
+            else:
+                logger.info("Session expired, will re-authenticate")
+    
+    # Need to (re)authenticate
+    session_id = _auto_login_with_retry()
+    
+    if session_id:
+        return session_id
+    
+    # Check if credentials are configured
+    taiga_host, taiga_username, _ = _get_auto_login_credentials()
+    if not taiga_host or not taiga_username:
+        raise PermissionError(
+            "No session available and auto-login not configured. "
+            "Either call login() to get a session_id, or configure TAIGA_API_URL, "
+            "TAIGA_USERNAME, and TAIGA_PASSWORD environment variables for auto-login."
+        )
+    
+    raise PermissionError(
+        f"Failed to establish session after {resilience_config.max_retries} attempts. "
+        "Please check Taiga server availability and credentials."
+    )
+
+
+# NOTE: We do NOT call _auto_login() at module load anymore (lazy initialization)
+# The first tool call will trigger authentication via _ensure_valid_session()
+logger.info("Taiga MCP Server initialized with lazy authentication (will authenticate on first tool call)")
+
 
 # --- Helper Function for Session Validation ---
 
@@ -94,27 +233,57 @@ _auto_login()
 def _get_authenticated_client(session_id: Optional[str] = None) -> TaigaClientWrapper:
     """
     Retrieves the authenticated TaigaClientWrapper for a given session ID.
-    If session_id is None or empty, tries to use auto-login session.
-    Raises PermissionError if the session is invalid or not found.
+    If session_id is None or empty, uses lazy auto-login with retry.
+    
+    This function now implements resilient session handling:
+    - Lazy authentication (on first use)
+    - Automatic session validation
+    - Automatic re-authentication on expiry
+    - Retry logic for transient failures
+    
+    Args:
+        session_id: Optional session ID. If not provided, uses auto-session.
+        
+    Returns:
+        Authenticated TaigaClientWrapper
+        
+    Raises:
+        PermissionError: If session is invalid and cannot be recovered
     """
-    # If no session_id provided, try auto-session
+    # If no session_id provided, use auto-session with lazy init
     if not session_id or session_id.strip() == "":
-        if _auto_session_id:
-            logger.debug(f"Using auto-login session: {_auto_session_id[:8]}...")
-            session_id = _auto_session_id
-        else:
-            raise PermissionError(
-                "No session_id provided and auto-login not configured. "
-                "Either call login() to get a session_id, or configure TAIGA_API_URL, "
-                "TAIGA_USERNAME, and TAIGA_PASSWORD environment variables for auto-login.")
+        # This will authenticate if needed, with retry logic
+        auto_session = _ensure_valid_session()
+        session_id = auto_session
     
     client = active_sessions.get(session_id)
-    # Also check if the client object itself exists and is authenticated
-    if not client or not client.is_authenticated:
-        logger.warning(f"Invalid or expired session ID provided: {session_id}")
-        # Raise PermissionError - FastMCP will map this to an appropriate error response
+    
+    # Check if the client exists
+    if not client:
+        logger.warning(f"Session ID not found: {session_id[:8] if session_id else 'None'}...")
         raise PermissionError(
-            f"Invalid or expired session ID: '{session_id}'. Please login again.")
+            f"Invalid session ID: '{session_id}'. Please login again or use auto-login."
+        )
+    
+    # Check if the client is authenticated
+    if not client.is_authenticated:
+        logger.warning(f"Session not authenticated: {session_id[:8]}...")
+        
+        # Try to re-authenticate if we have stored credentials
+        if client.has_stored_credentials:
+            try:
+                logger.info(f"Attempting to re-authenticate session {session_id[:8]}...")
+                if client.relogin():
+                    session_state.record_auth(session_id)
+                    logger.info(f"Re-authentication successful for session {session_id[:8]}...")
+                    return client
+            except Exception as e:
+                logger.error(f"Re-authentication failed: {e}")
+        
+        raise PermissionError(
+            f"Session expired: '{session_id}'. Please login again."
+        )
+    
     logger.debug(f"Retrieved valid client for session ID: {session_id[:8]}...")
     return client
 
@@ -317,7 +486,7 @@ def delete_project(session_id: str, project_id: int) -> Dict[str, Any]:
     taiga_client_wrapper = _get_authenticated_client(session_id) # Use wrapper variable name
     try:
         # Use pytaigaclient syntax: client.resource.delete(id=...)
-        taiga_client_wrapper.api.projects.delete(id=project_id)
+        taiga_client_wrapper.api.projects.delete(project_id)
         logger.info(f"Project {project_id} deleted successfully.")
         return {"status": "deleted", "project_id": project_id}
     except TaigaException as e:
@@ -1372,8 +1541,8 @@ def session_status(session_id: str) -> Dict[str, Any]:
     client_wrapper = active_sessions.get(session_id) # Use consistent var name
     if client_wrapper and client_wrapper.is_authenticated:
         try:
-            # Use pytaigaclient users.me() call
-            me = client_wrapper.api.users.me()
+            # Use pytaigaclient users.get_me() call
+            me = client_wrapper.api.users.get_me()
             # Extract username from the returned dict
             username = me.get('username', 'Unknown')
             logger.debug(
@@ -1396,6 +1565,196 @@ def session_status(session_id: str) -> Dict[str, Any]:
     else: # Session ID not found
         logger.debug(f"Session {session_id[:8]} not found.")
         return {"status": "inactive", "reason": "not_found", "session_id": session_id}
+
+
+# --- Health Check and Diagnostics Tools ---
+
+@mcp.tool("health_check", description="Check Taiga API connectivity, session status, and server health. Returns detailed diagnostics for troubleshooting.")
+def health_check() -> Dict[str, Any]:
+    """
+    Performs a comprehensive health check of the Taiga MCP server.
+    
+    Returns:
+        Dictionary containing:
+        - status: 'connected', 'disconnected', 'degraded', or 'unknown'
+        - session_valid: Whether there's a valid session
+        - api_reachable: Whether the Taiga API is reachable
+        - message: Human-readable status message
+        - latency_ms: API response latency in milliseconds
+        - details: Additional diagnostic information
+    """
+    import time
+    logger.info("Executing health_check...")
+    
+    result = {
+        "status": "unknown",
+        "session_valid": False,
+        "api_reachable": False,
+        "message": "",
+        "latency_ms": None,
+        "details": {},
+        "timestamp": datetime.now().isoformat()
+    }
+    
+    # Check if auto-login is configured
+    taiga_host, taiga_username, _ = _get_auto_login_credentials()
+    result["details"]["auto_login_configured"] = bool(taiga_host and taiga_username)
+    result["details"]["host"] = taiga_host if taiga_host else "Not configured"
+    
+    # Check if we have an active session
+    if _auto_session_id and _auto_session_id in active_sessions:
+        client = active_sessions[_auto_session_id]
+        result["details"]["session_id"] = _auto_session_id[:8] + "..."
+        
+        # Test the session
+        start = time.perf_counter()
+        try:
+            is_valid = client.validate_session()
+            latency = (time.perf_counter() - start) * 1000
+            result["latency_ms"] = round(latency, 2)
+            
+            if is_valid:
+                result["status"] = "connected"
+                result["session_valid"] = True
+                result["api_reachable"] = True
+                result["message"] = "Taiga API is reachable and session is valid"
+                
+                # Check for degraded state (recent failures)
+                if session_state.consecutive_failures > 0:
+                    result["status"] = "degraded"
+                    result["message"] = f"Connected but with {session_state.consecutive_failures} recent failures"
+            else:
+                result["status"] = "disconnected"
+                result["session_valid"] = False
+                result["api_reachable"] = True  # API responded, but session invalid
+                result["message"] = "Session is invalid or expired"
+                
+        except (ConnectionError, TimeoutError, OSError) as e:
+            latency = (time.perf_counter() - start) * 1000
+            result["latency_ms"] = round(latency, 2)
+            result["status"] = "disconnected"
+            result["api_reachable"] = False
+            result["message"] = f"Cannot reach Taiga API: {e}"
+            
+        except Exception as e:
+            latency = (time.perf_counter() - start) * 1000
+            result["latency_ms"] = round(latency, 2)
+            result["status"] = "unknown"
+            result["message"] = f"Health check error: {e}"
+    else:
+        # No active session
+        if taiga_host:
+            result["status"] = "disconnected"
+            result["message"] = "No active session. Will authenticate on first tool call."
+        else:
+            result["status"] = "disconnected"
+            result["message"] = "Auto-login not configured. Call login() or configure environment variables."
+    
+    # Add session state info
+    result["details"]["session_state"] = session_state.to_dict()
+    result["details"]["resilience_config"] = {
+        "max_retries": resilience_config.max_retries,
+        "retry_delay": resilience_config.retry_delay,
+        "session_refresh_interval": resilience_config.session_refresh_interval
+    }
+    
+    logger.info(f"Health check completed: {result['status']} - {result['message']}")
+    return result
+
+
+@mcp.tool("get_connection_status", description="Get current connection status and session statistics. Useful for monitoring and debugging.")
+def get_connection_status() -> Dict[str, Any]:
+    """
+    Returns the current connection status and statistics.
+    
+    Returns:
+        Dictionary containing:
+        - connected: Whether currently connected
+        - session_info: Current session information
+        - statistics: Success/failure counts
+        - config: Current resilience configuration
+    """
+    logger.debug("Executing get_connection_status...")
+    
+    # Determine connection state
+    connected = False
+    session_info = {
+        "has_session": False,
+        "session_id": None,
+        "is_authenticated": False
+    }
+    
+    if _auto_session_id and _auto_session_id in active_sessions:
+        client = active_sessions[_auto_session_id]
+        session_info["has_session"] = True
+        session_info["session_id"] = _auto_session_id[:8] + "..."
+        session_info["is_authenticated"] = client.is_authenticated
+        connected = client.is_authenticated
+        
+        # Add connection info from client
+        session_info.update(client.get_connection_info())
+    
+    result = {
+        "connected": connected,
+        "session_info": session_info,
+        "statistics": session_state.to_dict(),
+        "config": {
+            "max_retries": resilience_config.max_retries,
+            "retry_delay_seconds": resilience_config.retry_delay,
+            "session_refresh_interval_seconds": resilience_config.session_refresh_interval,
+        },
+        "active_sessions_count": len(active_sessions),
+        "timestamp": datetime.now().isoformat()
+    }
+    
+    return result
+
+
+@mcp.tool("force_reconnect", description="Force a reconnection to Taiga by invalidating the current session and re-authenticating.")
+def force_reconnect() -> Dict[str, Any]:
+    """
+    Forces a reconnection to Taiga by clearing the current session and re-authenticating.
+    Useful when the session is in a bad state.
+    
+    Returns:
+        Dictionary with reconnection status
+    """
+    global _auto_session_id
+    logger.info("Force reconnect requested...")
+    
+    # Clear current auto-session
+    if _auto_session_id:
+        old_session = _auto_session_id[:8] + "..."
+        active_sessions.pop(_auto_session_id, None)
+        _auto_session_id = None
+        logger.info(f"Cleared old session: {old_session}")
+    
+    # Attempt to re-authenticate
+    try:
+        new_session = _auto_login_with_retry()
+        if new_session:
+            return {
+                "status": "success",
+                "message": "Successfully reconnected to Taiga",
+                "session_id": new_session[:8] + "...",
+                "timestamp": datetime.now().isoformat()
+            }
+        else:
+            return {
+                "status": "failed",
+                "message": "Failed to reconnect. Check credentials and Taiga availability.",
+                "is_retryable": True,
+                "timestamp": datetime.now().isoformat()
+            }
+    except Exception as e:
+        error = classify_exception(e)
+        return {
+            "status": "error",
+            "message": str(e),
+            "error_code": error.code.value,
+            "is_retryable": error.is_retryable,
+            "timestamp": datetime.now().isoformat()
+        }
 
 
 # --- Run the server ---

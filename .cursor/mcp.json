@@ -1,0 +1,23 @@
+{
+  "mcpServers": {
+    "taiga-mcp": {
+      "command": "uv",
+      "args": [
+        "--directory",
+        "/Volumes/dev-4tb/AA-GitHub/MCP/mcp-taiga",
+        "run",
+        "src/server.py"
+      ],
+      "env": {
+        "TAIGA_TRANSPORT": "stdio",
+        "TAIGA_API_URL": "https://project.ai-advantage.au",
+        "TAIGA_USERNAME": "matthew@hydradigital.com.au",
+        "TAIGA_PASSWORD": "TaigaAdmin2025!",
+        "LOG_LEVEL": "INFO",
+        "TAIGA_MAX_RETRIES": "3",
+        "TAIGA_RETRY_DELAY": "1.0",
+        "TAIGA_SESSION_REFRESH_INTERVAL": "3600"
+      }
+    }
+  }
+}
